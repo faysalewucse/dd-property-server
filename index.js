@@ -1,9 +1,18 @@
 const express = require("express");
 const cors = require("cors");
 const jwt = require("jsonwebtoken");
+const { initializeApp } = require("firebase-admin/app");
+const { getAuth } = require("firebase-admin/auth");
 const { verifyJWT } = require("./middleware/verifyJWT");
 
 require("dotenv").config();
+
+if (!process.env.JWT_SECRET_KEY) {
+  throw new Error("JWT_SECRET_KEY must be set");
+}
+
+// Only the project ID is needed to verify Firebase ID tokens.
+initializeApp({ projectId: process.env.FIREBASE_PROJECT_ID });
 
 const app = express();
 app.use(cors());
@@ -15,25 +24,60 @@ app.get("/", (req, res) => {
   res.send("DD Property Server is running");
 });
 
-app.post("/jwt", (req, res) => {
-  const user = req.body;
-  const token = jwt.sign(user, process.env.JWT_SECRET_KEY, { expiresIn: "1h" });
-  res.send({ token });
+// Issue an API token only for a user who proves their identity with a
+// Firebase ID token. The token payload is built server-side so clients
+// cannot choose their own email or inject extra claims.
+app.post("/jwt", async (req, res) => {
+  const { idToken } = req.body || {};
+  if (typeof idToken !== "string" || !idToken) {
+    return res
+      .status(400)
+      .send({ error: true, message: "idToken is required" });
+  }
+  try {
+    const decoded = await getAuth().verifyIdToken(idToken);
+    if (!decoded.email) {
+      return res
+        .status(401)
+        .send({ error: true, message: "Unauthorized Access" });
+    }
+    const token = jwt.sign(
+      { email: decoded.email },
+      process.env.JWT_SECRET_KEY,
+      {
+        algorithm: "HS256",
+        expiresIn: "1h",
+      },
+    );
+    res.send({ token });
+  } catch (err) {
+    res.status(401).send({ error: true, message: "Unauthorized Access" });
+  }
 });
 
 // Payment API
 app.post("/create-payment-intent", verifyJWT, async (req, res) => {
-  const { price } = req.body;
-  const amount = parseInt(price) * 100;
-  const paymentIntent = await stripe.paymentIntents.create({
-    amount: amount,
-    currency: "usd",
-    payment_method_types: ["card"],
-  });
+  try {
+    const { price } = req.body || {};
+    const amount = parseInt(price) * 100;
+    if (!Number.isInteger(amount) || amount <= 0) {
+      return res.status(400).send({ error: true, message: "Invalid price" });
+    }
+    const paymentIntent = await stripe.paymentIntents.create({
+      amount: amount,
+      currency: "usd",
+      payment_method_types: ["card"],
+    });
 
-  res.send({
-    clientSecret: paymentIntent.client_secret,
-  });
+    res.send({
+      clientSecret: paymentIntent.client_secret,
+    });
+  } catch (err) {
+    // Without this, a thrown error becomes an unhandled rejection that
+    // crashes the whole process.
+    console.error(err);
+    res.status(500).send({ error: true, message: "Payment failed" });
+  }
 });
 
 const { MongoClient, ServerApiVersion, ObjectId } = require("mongodb");
@@ -74,15 +118,42 @@ async function run() {
       res.send(result);
     });
 
-    app.get("/users/:userEmail", async (req, res) => {
+    // A user may read their own record; admins may read anyone's.
+    app.get("/users/:userEmail", verifyJWT, async (req, res) => {
       const email = req.params.userEmail;
+      if (email !== req.decoded.email) {
+        const requester = await users.findOne({ email: req.decoded.email });
+        if (requester?.role !== "admin") {
+          return res
+            .status(403)
+            .send({ error: true, message: "forbidden message" });
+        }
+      }
       const result = await users.findOne({ email: email });
       res.send(result);
     });
 
-    app.post("/user", async (req, res) => {
-      const user = req.body;
-      const result = await users.insertOne(user);
+    // Create the signed-in user's own record. Only known profile fields are
+    // accepted; email comes from the verified token and role is always set
+    // by the server, so a client cannot register itself as an admin.
+    app.post("/user", verifyJWT, async (req, res) => {
+      const body = req.body || {};
+      const pick = (key) =>
+        typeof body[key] === "string" ? body[key].slice(0, 500) : "";
+      const user = {
+        name: pick("name"),
+        email: req.decoded.email,
+        photoURL: pick("photoURL"),
+        address: pick("address"),
+        gender: pick("gender"),
+        phoneNumber: pick("phoneNumber"),
+        role: "student",
+      };
+      const result = await users.updateOne(
+        { email: user.email },
+        { $setOnInsert: user },
+        { upsert: true },
+      );
       res.send(result);
     });
 
